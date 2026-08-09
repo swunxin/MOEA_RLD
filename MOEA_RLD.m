@@ -1,259 +1,411 @@
 classdef MOEA_RLD < ALGORITHM
-% MOEA-RLD: Adaptive Dual-Space Reward-driven Learning Discriminator
-%
-%   Reference implementation of the algorithm proposed in:
-%     Z. Xue, K. Cheng, X. Liu, Y. Li, and G. Xin, "Adaptive Dual-Space
-%     Discriminator for Real-World Large-Scale Multi-Objective
-%     Optimization," 2026. (Please cite the published version once
-%     available.)
-%
-%   MOEA-RLD coordinates an objective-space selection strategy (SDE) and a
-%   decision-space selection strategy (SOM) through a lightweight,
-%   non-parametric actor-critic reward-driven discriminator (RLD), and
-%   integrates the two branches with a cross-generational population pool.
-%
-%   If you use this code, please cite the paper above.
+% MOEA_RLD
+% State-aware recurrent adaptive operator selection for large-scale
+% multi-objective optimization. The controller coordinates the SDE and SOM
+% search paths using direct population feedback and relative action credit.
 
     methods
-        function main(Algorithm, Problem)
+        function main(Algorithm,Problem)
+            [D,tau0,H,entropyBonus,learnRate,r_frac,K_max] = Algorithm.ParameterSet( ...
+                repmat(ceil(Problem.N.^(1/(Problem.M-1))),1,Problem.M-1), ...
+                0.7,5,0,0.01,0.1,30);
 
-            %% Parameter initialization
-            % SOM parameters: D = neurons per latent dimension,
-            % tau0 = base learning rate, H = neighborhood mating pool size.
-            [D, tau0, H] = Algorithm.ParameterSet( ...
-                repmat(ceil(Problem.N.^(1/(Problem.M-1))), 1, Problem.M-1), 0.7, 5);
-
-            % Uniform reference vectors and population sizing.
-            [V, Problem.N] = UniformPoint(Problem.N, Problem.M);
-            Problem.N      = prod(D);
-
-            % Initial population from the problem definition.
+            assert(r_frac > 0 && K_max >= 1, ...
+                'r_frac and K_max must be positive.');
+            [V,Problem.N] = UniformPoint(Problem.N,Problem.M);
+            Problem.N = prod(D);
             Population = Problem.Initialization();
+            BANK = updateBank([],Population,r_frac,K_max,[]);
 
-            %% SOM grid construction and pairwise distance precomputation
-            % Initial neighborhood radius and training set; W stores the
-            % neuron weight vectors (one per neuron, initialized from S).
             sigma0 = sqrt(sum(D.^2)/(Problem.M-1))/2;
-            S      = Population.decs;
-            W      = S;
+            S = Population.decs;
+            W = S;
 
-            % Build the SOM lattice coordinates Z and the pairwise lattice
-            % distance matrix LDis; B caches the H nearest lattice
-            % neighbors of each neuron (excluding itself).
-            D = arrayfun(@(S) 1:S, D, 'UniformOutput', false);
-            eval(sprintf('[%s]=ndgrid(D{:});', sprintf('c%d,', 1:length(D))));
-            eval(sprintf('Z=[%s];',           sprintf('c%d(:),', 1:length(D))));
-            LDis  = pdist2(Z, Z);
-            [~,B] = sort(LDis, 2);
-            B     = B(:, 2:min(H+1, end));
+            D = arrayfun(@(S)1:S,D,'UniformOutput',false);
+            eval(sprintf('[%s]=ndgrid(D{:});',sprintf('c%d,',1:length(D))));
+            eval(sprintf('Z=[%s];',sprintf('c%d(:),',1:length(D))));
+            LDis = pdist2(Z,Z);
+            [~,B] = sort(LDis,2);
+            B = B(:,2:min(H+1,end));
 
-            %% A2C state and reward bookkeeping
-            % w_A / w_B           : Actor weights for the SDE and SOM branches.
-            % V_old_A / V_old_B   : previous Critic estimates per branch.
-            % RewardBuffer_*      : rolling reward windows used by the Critic warm-up.
-            % trainingGapCounter  : counts main-loop generations between Critic updates.
-            w_A = 0.5;  w_B = 0.5;
-            V_old_A = 0; V_old_B = 0;
-            RewardBuffer_A = []; RewardBuffer_B = [];
+            %% Controller initialization
+            cfg.numActions = 2;
+            cfg.use_cache_only = true;
+            cfg.zero_on_miss = true;
+            cfg.feature_mask = [1 0 0 1 1 1 1];
+            cfg.minimize = false;
+
+            State('reset');
+            prev_pi = 0;
+            State('push_cache',struct('have',true, ...
+                'ndr_prev2cur',0,'c_ba',0,'c_ab',0));
+            cfg.current_fitness = calFitness(Population.objs);
+            s0_raw = State(Population,prev_pi,cfg);
+            prev_survF1 = 0;
+            prev_decDiv = decisionDiversity(Population.decs);
+            s0 = [s0_raw.*feature_weights(0,cfg.feature_mask); ...
+                prev_survF1;prev_decDiv;0];
+
+            inputSize = numel(s0);
+            layers = [
+                sequenceInputLayer(inputSize,"Name","input", ...
+                    "Normalization","none")
+                lstmLayer(16,"OutputMode","sequence","Name","lstm")
+                fullyConnectedLayer(2,"Name","fc_out")
+            ];
+            dlnet = dlnetwork(layerGraph(layers));
+            idxW = strcmp(dlnet.Learnables.Layer,'fc_out') & ...
+                strcmp(dlnet.Learnables.Parameter,'Weights');
+            idxB = strcmp(dlnet.Learnables.Layer,'fc_out') & ...
+                strcmp(dlnet.Learnables.Parameter,'Bias');
+            dlnet.Learnables.Value{idxW} = dlarray(zeros( ...
+                size(dlnet.Learnables.Value{idxW}), ...
+                'like',dlnet.Learnables.Value{idxW}));
+            dlnet.Learnables.Value{idxB} = dlarray(zeros( ...
+                size(dlnet.Learnables.Value{idxB}), ...
+                'like',dlnet.Learnables.Value{idxB}));
+
+            qA = 0; qB = 0; qInitA = false; qInitB = false;
+            dirBeta = 0.99;
+            advScale = 3;
+            trainingGap = 5;
+            temperature = 0.7;
+            probClip = [0.1,0.9];
+            X_buffer = [];
+            actions_buffer = [];
+            advantages_buffer_A = [];
+            advantages_buffer_B = [];
             trainingGapCounter = 0;
 
+            rewardLambda = 0.5;
+            diversityDecay = 0.95;
+            emaVar_d = 0;
+            emaInit_d = false;
+
             %% Main evolutionary loop
-            while Algorithm.NotTerminated(Population)
+            terminatedByPlatEMO = false;
+            try
+                while Algorithm.NotTerminated(Population)
+                    Population_temp = Population;
+                    populationSizeBefore = numel(Population_temp);
+                    if populationSizeBefore < 1
+                        error('MOEA_RLD:EmptyPopulation', ...
+                            'APD returned an empty population.');
+                    end
+                    Fitness = calFitness(Population.objs);
 
-                % --- Compute policy probability and pick a selection branch -----------
-                % weight_combine acts as the probability of activating the SDE branch.
-                weight_combine = w_combine(w_A, w_B);
-
-                f_a = 0; f_b = 0;                 % branch flags
-                Population_temp = Population;     % snapshot of the previous generation
-                Fitness = calFitness(Population.objs);
-
-                randomPro = rand();
-                if randomPro < weight_combine
-
-                    %% Branch A: SDE-based mating selection (objective space)
-                    f_a = 1;
-
-                    % Build random non-overlapping pairs whose total count
-                    % is the largest even number not exceeding |Population|.
-                    if length(Population) >= 2
-                        Rank = randperm(length(Population), floor(length(Population)/2)*2);
+                    cfg.current_fitness = Fitness;
+                    progress = min(max(Problem.FE/Problem.maxFE,0),1);
+                    state_raw = State(Population,prev_pi,cfg);
+                    state_t = [state_raw.*feature_weights( ...
+                        progress,cfg.feature_mask);prev_survF1; ...
+                        prev_decDiv;progress];
+                    X_buffer = [X_buffer,state_t]; %#ok<AGROW>
+                    [action,pi_vec] = predictLSTMAction( ...
+                        dlnet,X_buffer,temperature,probClip);
+                    if action == 1
+                        if length(Population) >= 2
+                            Rank = randperm(length(Population), ...
+                                floor(length(Population)/2)*2);
+                        else
+                            Rank = [1,1];
+                        end
+                        Loser = Rank(1:end/2);
+                        Winner = Rank(end/2+1:end);
+                        Change = Fitness(Loser) >= Fitness(Winner);
+                        Temp = Winner(Change);
+                        Winner(Change) = Loser(Change);
+                        Loser(Change) = Temp;
                     else
-                        Rank = [1, 1];
-                    end
-
-                    % Split into tentative Loser / Winner halves and then
-                    % swap so that the lower SDE fitness wins each pair.
-                    Loser  = Rank(1:end/2);
-                    Winner = Rank(end/2+1:end);
-                    Change = Fitness(Loser) >= Fitness(Winner);
-                    Temp   = Winner(Change);
-                    Winner(Change) = Loser(Change);
-                    Loser(Change)  = Temp;
-
-                else
-
-                    %% Branch B: SOM-based mating selection (decision space)
-                    f_b   = 1;
-                    Winner = [];
-                    Loser  = [];
-
-                    % Refresh the SOM training set with the current
-                    % population so that W tracks the evolving topology.
-                    S = Population.decs;
-
-                    % SOM training pass: for each sample, decay sigma and
-                    % tau over the elapsed budget, find the best matching
-                    % neuron, and pull its neighborhood toward the sample.
-                    for s = 1 : size(S, 1)
-                        sigma  = sigma0 * (1 - (Problem.FE+s)/Problem.maxFE);
-                        tau    = tau0   * (1 - (Problem.FE+s)/Problem.maxFE);
-                        [~,u1] = min(pdist2(S(s,:), W));
-                        U      = LDis(u1,:) < sigma;
-                        W(U,:) = W(U,:) + tau .* repmat(exp(-LDis(u1,U))', 1, size(W,2)) ...
-                                              .* (repmat(S(s,:), sum(U), 1) - W(U,:));
-                    end
-
-                    % Associate each solution with a distinct neuron by
-                    % iteratively matching a randomly chosen unassigned
-                    % solution to its nearest unassigned neuron.
-                    A  = 1 : size(Population, 2);
-                    U  = 1 : size(Population, 2);
-                    XU = zeros(1, size(Population, 2));
-                    for i = 1 : size(Population, 2)
-                        x        = randi(length(A));
-                        [~,u]    = min(pdist2(Population(A(x)).dec, W(U,:)));
-                        XU(U(u)) = A(x);
-                        A(x)     = [];
-                        U(u)     = [];
-                    end
-
-                    % Within each neuron's lattice neighborhood, compete
-                    % against a randomly drawn neighbor; lower SDE fitness
-                    % becomes the Winner of that pair.
-                    for neuron = 1 : size(Population, 2)
-                        centerSolution = XU(neuron);
-
-                        max_nu         = size(B, 2);
-                        randomIndex    = randi([1, max_nu]);
-                        randomSolution = XU(B(neuron, randomIndex));
-
-                        if Fitness(centerSolution) > Fitness(randomSolution)
-                            Winner = [Winner, centerSolution];
-                            Loser  = [Loser,  randomSolution];
-                        else
-                            Winner = [Winner, randomSolution];
-                            Loser  = [Loser,  centerSolution];
-                        end
-                    end
-
-                    % For each Winner-Loser pair, draw one additional peer
-                    % uniformly at random from the population, excluding
-                    % both members of that pair. The peer feeds the damped
-                    % exploration term used by Operator_div.
-                    numPairs = numel(Loser);
-                    allIdx   = 1 : numel(Population);
-                    PeerIdx  = zeros(1, numPairs);
-                    for k = 1 : numPairs
-                        pool       = setdiff(allIdx, [Winner(k), Loser(k)]);
-                        PeerIdx(k) = pool(randi(numel(pool)));
-                    end
-
-                end
-
-                %% Offspring generation
-                % SOM branch couples with the diversity-oriented generator,
-                % SDE branch couples with the convergence-oriented generator.
-                if f_b
-                    Offspring = Operator_div(Problem, Population(Loser), ...
-                                                      Population(Winner), ...
-                                                      Population(PeerIdx));
-                else
-                    Offspring = Operator_cov(Problem, Population(Loser), ...
-                                                      Population(Winner));
-                end
-
-                %% Environmental selection and population pool
-                % Environmental selection filters the union of the current
-                % population and the offspring; the pool then merges that
-                % output with the previous-generation snapshot and the raw
-                % offspring to preserve cross-generational diversity.
-                Population = EnvironmentalSelection([Population, Offspring], V, ...
-                                                    (Problem.FE/Problem.maxFE)^2);
-                Population = Pop_Pool(Population, Population_temp, Offspring, Problem);
-
-                %% Critic and Actor update (every t_rate generations)
-                % trainingGapCounter increments once per generation. When it
-                % reaches a multiple of t_rate (=10), the active branch's
-                % Critic and Actor are updated using the NCR-based reward.
-                trainingGapCounter = trainingGapCounter + 1;
-
-                if mod(trainingGapCounter, 10) == 0
-
-                    if f_a == 1
-
-                        % NCR reward computed between the snapshot of the
-                        % previous generation and the current population.
-                        [r_a, C_BA, C_AB] = ComparePop(Population_temp, Population);
-
-                        % Rolling reward window of length 3 used by the
-                        % Critic warm-up phase.
-                        if length(RewardBuffer_A) >= 3
-                            RewardBuffer_A = [RewardBuffer_A(2:end), r_a];
-                        else
-                            RewardBuffer_A = [RewardBuffer_A, r_a];
+                        Winner = [];
+                        Loser = [];
+                        S = Population.decs;
+                        for s = 1:size(S,1)
+                            sigma = sigma0*(1-(Problem.FE+s)/Problem.maxFE);
+                            tau = tau0*(1-(Problem.FE+s)/Problem.maxFE);
+                            [~,u1] = min(pdist2(S(s,:),W));
+                            U = LDis(u1,:) < sigma;
+                            W(U,:) = W(U,:) + tau.*repmat( ...
+                                exp(-LDis(u1,U))',1,size(W,2)).* ...
+                                (repmat(S(s,:),sum(U),1)-W(U,:));
                         end
 
-                        rt_mean_A         = mean(RewardBuffer_A);
-                        [V_new_A, A_A]    = a_update_critic(r_a, rt_mean_A, V_old_A, trainingGapCounter);
-                        w_A               = w_update_actor(A_A, w_A);
-                        V_old_A           = V_new_A;
-                        r_temp            = r_a;
-
-                    elseif f_b == 1
-
-                        % NCR reward for the SOM branch.
-                        [r_b, C_BA, C_AB] = ComparePop(Population_temp, Population);
-
-                        if length(RewardBuffer_B) >= 3
-                            RewardBuffer_B = [RewardBuffer_B(2:end), r_b];
-                        else
-                            RewardBuffer_B = [RewardBuffer_B, r_b];
+                        K = numel(Population);
+                        A = 1:K;
+                        U = 1:size(W,1);
+                        XU = zeros(1,size(W,1));
+                        for i = 1:K
+                            x = randi(length(A));
+                            [~,u] = min(pdist2(Population(A(x)).dec,W(U,:)));
+                            XU(U(u)) = A(x);
+                            A(x) = [];
+                            U(u) = [];
                         end
 
-                        rt_mean_B         = mean(RewardBuffer_B);
-                        [V_new_B, A_B]    = a_update_critic(r_b, rt_mean_B, V_old_B, trainingGapCounter);
-                        w_B               = w_update_actor(A_B, w_B);
-                        V_old_B           = V_new_B;
-                        r_temp            = r_b;
+                        occupied = find(XU > 0);
+                        for ii = 1:numel(occupied)
+                            neuron = occupied(ii);
+                            centerSolution = XU(neuron);
+                            activeNeighbors = B(neuron,XU(B(neuron,:)) > 0);
+                            if isempty(activeNeighbors)
+                                other = occupied(occupied ~= neuron);
+                                if isempty(other)
+                                    randomSolution = centerSolution;
+                                else
+                                    [~,nearest] = min(LDis(neuron,other));
+                                    randomSolution = XU(other(nearest));
+                                end
+                            else
+                                randomIndex = randi(numel(activeNeighbors));
+                                randomSolution = XU(activeNeighbors(randomIndex));
+                            end
+                            if Fitness(centerSolution) > Fitness(randomSolution)
+                                Winner = [Winner,centerSolution]; %#ok<AGROW>
+                                Loser = [Loser,randomSolution]; %#ok<AGROW>
+                            else
+                                Winner = [Winner,randomSolution]; %#ok<AGROW>
+                                Loser = [Loser,centerSolution]; %#ok<AGROW>
+                            end
+                        end
+                        targetPairs = floor(numel(Population)/2);
+                        if numel(Loser) > targetPairs
+                            keep = randperm(numel(Loser),targetPairs);
+                            Loser = Loser(keep);
+                            Winner = Winner(keep);
+                        end
 
+                        numPairs = numel(Loser);
+                        allIdx = 1:numel(Population);
+                        PeerIdx = zeros(1,numPairs);
+                        for k = 1:numPairs
+                            pool = setdiff(allIdx,[Winner(k),Loser(k)]);
+                            if isempty(pool)
+                                PeerIdx(k) = Winner(k);
+                            else
+                                PeerIdx(k) = pool(randi(numel(pool)));
+                            end
+                        end
                     end
+                    if action == 2
+                        Offspring = Operator_div(Problem,Population(Loser), ...
+                            Population(Winner),Population(PeerIdx));
+                    else
+                        Offspring = Operator_cov(Problem,Population(Loser), ...
+                            Population(Winner));
+                    end
+                    expectedOffspring = 2*floor(Problem.N/2);
+                    assert(numel(Offspring) == expectedOffspring, ...
+                        'MOEA_RLD:UnequalBranchCost', ...
+                        'Branch %d produced %d offspring; expected %d.', ...
+                        action,numel(Offspring),expectedOffspring);
+                    BANK = updateBank(BANK,[Population_temp,Offspring], ...
+                        r_frac,K_max,[]);
+                    Population = EnvironmentalSelection( ...
+                        [Population_temp,Offspring,BANK],V, ...
+                        (Problem.FE/Problem.maxFE)^2,Problem.N);
+                    populationSizeAfter = numel(Population);
+                    if populationSizeAfter < 1
+                        error('MOEA_RLD:BadPopulation', ...
+                            'Fixed-N APD returned %d individuals; expected %d.', ...
+                            populationSizeAfter,Problem.N);
+                    end
+                    assert(populationSizeAfter == Problem.N, ...
+                        'Fixed-N APD returned %d individuals; expected %d.', ...
+                        populationSizeAfter,Problem.N);
+                    %% Controller update
+                    trainingGapCounter = trainingGapCounter+1;
+                    [reward_ndr,C_BA,C_AB] = ComparePop( ...
+                        Population_temp,Population);
+                    State('push_cache',struct('have',true, ...
+                        'ndr_prev2cur',reward_ndr,'c_ba',C_BA,'c_ab',C_AB));
 
+                    decDiv_now = decisionDiversity(Population.decs);
+                    survF1_now = qualSurvival(Offspring,Population);
+                    dDiv = decDiv_now-prev_decDiv;
+                    if ~emaInit_d
+                        emaVar_d = dDiv^2+1e-12;
+                        emaInit_d = true;
+                    else
+                        emaVar_d = diversityDecay*emaVar_d + ...
+                            (1-diversityDecay)*dDiv^2;
+                    end
+                    dDivNorm = max(min(dDiv/(sqrt(emaVar_d)+1e-9),3),-3);
+                    reward = reward_ndr + ...
+                        (rewardLambda*progress)*dDivNorm;
+                    prev_decDiv = decDiv_now;
+                    prev_survF1 = survF1_now;
+                    prev_pi = pi_vec(action);
+
+                    if action == 1
+                        if ~qInitA
+                            qA = reward; qInitA = true;
+                        else
+                            qA = dirBeta*qA+(1-dirBeta)*reward;
+                        end
+                        if qInitA && qInitB
+                            A_rel = qA-qB;
+                        else
+                            A_rel = 0;
+                        end
+                        advantages_buffer_A = [advantages_buffer_A, ...
+                            advScale*A_rel]; %#ok<AGROW>
+                        advantages_buffer_B = [advantages_buffer_B,NaN]; %#ok<AGROW>
+                    else
+                        if ~qInitB
+                            qB = reward; qInitB = true;
+                        else
+                            qB = dirBeta*qB+(1-dirBeta)*reward;
+                        end
+                        if qInitA && qInitB
+                            A_rel = qB-qA;
+                        else
+                            A_rel = 0;
+                        end
+                        advantages_buffer_A = [advantages_buffer_A,NaN]; %#ok<AGROW>
+                        advantages_buffer_B = [advantages_buffer_B, ...
+                            advScale*A_rel]; %#ok<AGROW>
+                    end
+                    actions_buffer = [actions_buffer,action]; %#ok<AGROW>
+
+                    if mod(trainingGapCounter,trainingGap) == 0
+                        T = numel(actions_buffer);
+                        advantages_buffer = zeros(1,T, ...
+                            'like',advantages_buffer_A);
+                        idxA = actions_buffer == 1 & ...
+                            isfinite(advantages_buffer_A);
+                        idxB = actions_buffer == 2 & ...
+                            isfinite(advantages_buffer_B);
+                        advantages_buffer(idxA) = advantages_buffer_A(idxA);
+                        advantages_buffer(idxB) = advantages_buffer_B(idxB);
+                        dlnet = updateLSTMActor(dlnet, ...
+                            X_buffer,actions_buffer,advantages_buffer, ...
+                            trainingGap,learnRate,temperature,entropyBonus);
+                        X_buffer = [];
+                        actions_buffer = [];
+                        advantages_buffer_A = [];
+                        advantages_buffer_B = [];
+                    end
                 end
+            catch ME
+                if ~strcmp(ME.identifier,'PlatEMO:Termination')
+                    rethrow(ME);
+                end
+                terminatedByPlatEMO = true;
+            end
 
+            if terminatedByPlatEMO
+                error('PlatEMO:Termination','');
             end
         end
     end
 end
 
-%% ---------------------------------------------------------------------
-%  Helper: shift-based density (SDE) fitness with a small epsilon to
-%  protect against divide-by-zero when an objective axis has zero range.
-%  Returns one fitness value per individual; lower is better.
-%% ---------------------------------------------------------------------
-function Fitness = calFitness(PopObj)
-    N    = size(PopObj, 1);
-    fmax = max(PopObj, [], 1);
-    fmin = min(PopObj, [], 1);
-    span = max(fmax - fmin, eps);
-    PopObj = (PopObj - repmat(fmin, N, 1)) ./ repmat(span, N, 1);
+function d = decisionDiversity(decs)
+    if isempty(decs) || size(decs,1) < 2
+        d = 0;
+    else
+        d = mean(std(decs,0,1));
+    end
+end
 
-    Dis = inf(N);
-    for i = 1 : N
-        SPopObj = max(PopObj, repmat(PopObj(i,:), N, 1));
-        for j = [1:i-1, i+1:N]
-            Dis(i,j) = norm(PopObj(i,:) - SPopObj(j,:));
+function s = qualSurvival(Offspring,Population)
+    s = 0;
+    if isempty(Offspring) || isempty(Population), return; end
+    offDecs = Offspring.decs;
+    popDecs = Population.decs;
+    if isempty(offDecs), return; end
+    [tf,loc] = ismember(offDecs,popDecs,'rows');
+    if ~any(tf), return; end
+    [frontNo,~] = NDSort(Population.objs,size(popDecs,1));
+    isF1 = frontNo == 1;
+    s = sum(isF1(loc(tf)))/size(offDecs,1);
+end
+
+function w = feature_weights(~,mask)
+    w = ones(sum(mask),1);
+end
+
+function BANK = updateBank(BANK,Cand,r_frac,K_max,objThr)
+    if isempty(Cand), return; end
+    keep = (NDSort(Cand.objs,1) == 1);
+    if ~isempty(objThr)
+        keep = keep | (all(Cand.objs <= objThr,2))';
+    end
+    Cand = Cand(keep);
+    for i = 1:numel(Cand)
+        c = Cand(i);
+        isLead = ~isempty(objThr) && all(c.obj <= objThr);
+        if isempty(BANK)
+            BANK = c;
+            continue;
+        end
+        Bdec = BANK.decs;
+        cdec = c.dec;
+        allD = [Bdec;cdec];
+        lo = min(allD,[],1);
+        span = max(max(allD,[],1)-lo,1e-12);
+        Bn = (Bdec-lo)./span;
+        cn = (cdec-lo)./span;
+        d = sqrt(sum((Bn-cn).^2,2));
+        r = r_frac*sqrt(size(Bdec,2));
+        [dmin,j] = min(d);
+        if dmin <= r && dominates(c.obj,BANK(j).obj)
+            BANK(j) = c;
+        elseif isLead || dmin > r
+            BANK(end+1) = c; %#ok<AGROW>
+            if numel(BANK) > K_max
+                BANK = pruneClosest(BANK,objThr);
+            end
         end
     end
-    Fitness = min(Dis, [], 2);
+end
+
+function tf = dominates(a,b)
+    tf = all(a <= b) && any(a < b);
+end
+
+function BANK = pruneClosest(BANK,objThr)
+    LEAD_CAP = 100;
+    n = numel(BANK);
+    if n == 0, return; end
+    if ~isempty(objThr)
+        protected = all(BANK.objs <= objThr,2);
+    else
+        protected = false(n,1);
+    end
+    if n > LEAD_CAP
+        candidates = (1:n)';
+    else
+        candidates = find(~protected);
+    end
+    if isempty(candidates), return; end
+    Bdec = BANK.decs;
+    lo = min(Bdec,[],1);
+    span = max(max(Bdec,[],1)-lo,1e-12);
+    Bn = (Bdec-lo)./span;
+    distances = pdist2(Bn,Bn);
+    distances(1:n+1:end) = inf;
+    nearest = min(distances,[],2);
+    [~,index] = min(nearest(candidates));
+    BANK(candidates(index)) = [];
+end
+
+function Fitness = calFitness(PopObj)
+    N = size(PopObj,1);
+    if N <= 1
+        Fitness = zeros(N,1);
+        return;
+    end
+    fmax = max(PopObj,[],1);
+    fmin = min(PopObj,[],1);
+    span = max(fmax-fmin,eps);
+    PopObj = (PopObj-repmat(fmin,N,1))./repmat(span,N,1);
+    Dis = inf(N);
+    for i = 1:N
+        SPopObj = max(PopObj,repmat(PopObj(i,:),N,1));
+        for j = [1:i-1,i+1:N]
+            Dis(i,j) = norm(PopObj(i,:)-SPopObj(j,:));
+        end
+    end
+    Fitness = min(Dis,[],2);
 end

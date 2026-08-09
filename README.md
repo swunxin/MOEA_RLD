@@ -1,50 +1,54 @@
 # MOEA-RLD
 
-**Adaptive Dual-Space Reward-driven Learning Discriminator for Real-World Large-Scale Multi-Objective Optimization**
+MATLAB implementation of **MOEA-RLD: Adaptive Dual-Space Discriminator for Large-Scale Multi-Objective Optimization**.
 
-MOEA-RLD is a multi-objective evolutionary algorithm for large-scale multi-objective optimization problems (LSMOPs). It coordinates an objective-space selection strategy (Shift-based Density Estimation, SDE) and a decision-space selection strategy (Self-Organizing Map, SOM) through a lightweight, **non-parametric actor–critic reward-driven discriminator (RLD)** that adapts the selection policy online from population-improvement feedback, without any neural function approximator. The two branches are paired with complementary competitive-swarm generators and integrated through a cross-generational population pool.
+MOEA-RLD coordinates two complete search paths during evolution:
 
-This repository provides the reference MATLAB implementation of MOEA-RLD, built on top of the [PlatEMO](https://github.com/BIMK/PlatEMO) platform.
+- **SDE path:** objective-space selection coupled with a convergence-oriented competitive-swarm generator;
+- **SOM path:** decision-space selection coupled with a diversity-oriented competitive-swarm generator.
+
+A state-aware recurrent adaptive operator-selection policy maps direct population feedback to the probability of selecting the two paths. The LSTM uses eight state variables describing recent transition feedback, population quality, objective- and decision-space diversity, offspring survival, the preceding action probability, and search progress. The controller maintains independent, exponentially smoothed reward traces for the two actions and updates the policy from their relative credit. A bounded decision-space bank and fixed-size APD environmental selection are used in the population update.
 
 ## Requirements
 
-- MATLAB (R2018b or later recommended)
-- [PlatEMO](https://github.com/BIMK/PlatEMO) (v4.x)
+- MATLAB with Deep Learning Toolbox;
+- Statistics and Machine Learning Toolbox;
+- [PlatEMO](https://github.com/BIMK/PlatEMO) v4.5 or a compatible release.
+
+Copy this directory into `PlatEMO/Algorithms/Multi-objective optimization/` and add the PlatEMO root to the MATLAB path.
 
 ## Usage
 
-1. Install PlatEMO and make sure it runs in MATLAB.
-2. Copy the files of this repository into a subfolder of `PlatEMO/Algorithms/`, e.g. `PlatEMO/Algorithms/Multi-objective optimization/MOEA_RLD/`.
-3. Run MOEA-RLD through the PlatEMO command-line interface, for example:
-
 ```matlab
-% M: objectives, D: decision variables, N: population size,
-% maxFE: maximum number of function evaluations (10000 * D in the paper)
-platemo('algorithm', @MOEA_RLD, 'problem', @LSMOP1, 'M', 2, 'D', 100, 'N', 100, 'maxFE', 1000000);
+platemo('algorithm', @MOEA_RLD, ...
+        'problem', @LSMOP1, ...
+        'M', 2, 'D', 100, 'N', 100, ...
+        'maxFE', 10000 * 100);
 ```
 
-## File Overview
+The implementation uses the paper settings: an LSTM with 16 hidden units, update window `K=5`, learning rate `eta=0.01`, reward-trace coefficient `beta=0.99`, temperature `T=0.7`, probability bounds `[0.1, 0.9]`, relative-credit scale `3`, decision-diversity reward coefficient `0.5*tau_t`, and decision-diversity second-moment decay `0.95`. The bank radius and capacity are `r_frac=0.1` and `K_max=30`, respectively.
 
-| File | Description |
-|------|-------------|
-| `MOEA_RLD.m` | Main algorithm class (entry point) implementing the RLD main loop. |
-| `EnvironmentalSelection.m` | Reference-vector environmental selection with angle-penalized distance (APD). |
-| `Operator_cov.m` | Convergence-oriented generator (`generator_cov`). |
-| `Operator_div.m` | Diversity-oriented generator (`generator_div`) with a damped peer-attraction term. |
-| `Pop_Pool.m` | Cross-generational population pool that accumulates selection imprints over generations. |
-| `ComparePop.m` | Net coverage ratio (NCR) reward between two populations. |
-| `a_update_critic.m` | Non-parametric Critic update based on an exponential moving average (EMA). |
-| `w_update_actor.m` | Actor weight update from the advantage signal. |
-| `w_combine.m` | Converts the Actor weights into the branch activation probability. |
+## Files
+
+- `MOEA_RLD.m` — main algorithm;
+- `State.m` — population-state construction;
+- `predictLSTMAction.m` and `updateLSTMActor.m` — policy inference and update;
+- `ComparePop.m` — net dominance change;
+- `Operator_cov.m` and `Operator_div.m` — convergence- and diversity-oriented generators;
+- `EnvironmentalSelection.m` — fixed-size APD environmental selection.
+
+## Reproducibility
+
+The code exposes only the state-aware recurrent controller used by the revised method. Historical actor--critic and trace-only diagnostic paths are not included in this release.
 
 ## Citation
 
 If you use this code, please cite:
 
-> Z. Xue, K. Cheng, X. Liu, Y. Li, and G. Xin, "Adaptive Dual-Space Discriminator for Real-World Large-Scale Multi-Objective Optimization," 2026.
+> Z. Xue, K. Cheng, X. Liu, Y. Li, and G. Xin. Adaptive Dual-Space Discriminator for Large-Scale Multi-Objective Optimization.
 
-The full bibliographic details (venue, volume, DOI) will be updated once the paper is published.
+The bibliographic details will be updated after publication.
 
 ## Contact
 
-For questions, please contact Gang Xin (`xin_gang@swun.edu.cn`).
+Gang Xin: xin_gang@swun.edu.cn
